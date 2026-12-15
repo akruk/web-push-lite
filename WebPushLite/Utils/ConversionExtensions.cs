@@ -23,6 +23,26 @@ internal static class ConversionExtensions
         return Convert.FromBase64String(base64);
     }
 
+    /// <summary>
+    /// Decodes a required base64url argument, reporting a missing or malformed value
+    /// as an <see cref="ArgumentException"/> for <paramref name="paramName"/>.
+    /// </summary>
+    /// <param name="description">How the value is named in error messages, e.g. "Public key".</param>
+    public static byte[] DecodeBase64UrlArgument(this string? value, string paramName, string description)
+    {
+        if (string.IsNullOrEmpty(value))
+            throw new ArgumentException($"{description} is required.", paramName);
+
+        try
+        {
+            return value!.DecodeFromBase64Url();
+        }
+        catch (FormatException e)
+        {
+            throw new ArgumentException($"{description} is not valid base64url.", paramName, e);
+        }
+    }
+
     public static string EncodeToBase64Url(this byte[] bytes)
     {
         return Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');

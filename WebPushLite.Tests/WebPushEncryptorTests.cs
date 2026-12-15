@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using WebPushLite.Models;
 using WebPushLite.Utils;
 
 namespace WebPushLite.Tests;
@@ -28,7 +29,7 @@ public class WebPushEncryptorTests
         });
 
         var message = WebPushEncryptor.Encrypt(
-            Encoding.UTF8.GetBytes(Plaintext), UaPublic, AuthSecret, server, Salt.DecodeFromBase64Url());
+            Encoding.UTF8.GetBytes(Plaintext), SubscriptionKeys.Parse(UaPublic, AuthSecret), server, Salt.DecodeFromBase64Url());
 
         Assert.That(message.ContentEncoding, Is.EqualTo("aes128gcm"));
         Assert.That(message.Body.EncodeToBase64Url(), Is.EqualTo(ExpectedMessage));
@@ -42,7 +43,7 @@ public class WebPushEncryptorTests
         using var ua = TestCrypto.CreateUserAgentKey(out var p256dh);
         var auth = TestCrypto.RandomAuth(out var authBytes);
 
-        var message = WebPushEncryptor.Encrypt(Encoding.UTF8.GetBytes(payload), p256dh, auth);
+        var message = WebPushEncryptor.Encrypt(Encoding.UTF8.GetBytes(payload), SubscriptionKeys.Parse(p256dh, auth));
 
         Assert.That(Encoding.UTF8.GetString(TestCrypto.Decrypt(message.Body, ua, authBytes)), Is.EqualTo(payload));
     }
@@ -54,11 +55,14 @@ public class WebPushEncryptorTests
         var auth = TestCrypto.RandomAuth(out _);
         var payload = Encoding.UTF8.GetBytes("same");
 
-        var a = WebPushEncryptor.Encrypt(payload, p256dh, auth);
-        var b = WebPushEncryptor.Encrypt(payload, p256dh, auth);
+        var keys = SubscriptionKeys.Parse(p256dh, auth);
 
-        Assert.That(a.Salt, Is.Not.EqualTo(b.Salt));
-        Assert.That(a.ServerPublicKey, Is.Not.EqualTo(b.ServerPublicKey));
+        var a = WebPushEncryptor.Encrypt(payload, keys).Body;
+        var b = WebPushEncryptor.Encrypt(payload, keys).Body;
+
+        // Body header: salt(16) || rs(4) || idlen(1) || server public key(65)
+        Assert.That(a[..16], Is.Not.EqualTo(b[..16]), "salt");
+        Assert.That(a[21..86], Is.Not.EqualTo(b[21..86]), "server public key");
     }
 
     [Test]
@@ -69,7 +73,7 @@ public class WebPushEncryptorTests
         var payload = new byte[WebPushEncryptor.MaxPayloadLength];
         Random.Shared.NextBytes(payload);
 
-        var message = WebPushEncryptor.Encrypt(payload, p256dh, auth);
+        var message = WebPushEncryptor.Encrypt(payload, SubscriptionKeys.Parse(p256dh, auth));
 
         Assert.That(message.Body, Has.Length.EqualTo(4096));
         Assert.That(TestCrypto.Decrypt(message.Body, ua, authBytes), Is.EqualTo(payload));
@@ -82,15 +86,17 @@ public class WebPushEncryptorTests
         var auth = TestCrypto.RandomAuth(out _);
 
         Assert.Throws<ArgumentException>(() =>
-            WebPushEncryptor.Encrypt(new byte[WebPushEncryptor.MaxPayloadLength + 1], p256dh, auth));
+            WebPushEncryptor.Encrypt(new byte[WebPushEncryptor.MaxPayloadLength + 1], SubscriptionKeys.Parse(p256dh, auth)));
     }
 
     [TestCase("not base64!!", "BTBZMqHH6r4Tts7J_aSIgg")]
     [TestCase("BBBB", "BTBZMqHH6r4Tts7J_aSIgg")]
     [TestCase(UaPublic, "AAAA")]
     [TestCase(UaPublic, "%%%%")]
-    public void Encrypt_RejectsMalformedSubscriptionKeys(string p256dh, string auth)
+    [TestCase("", "BTBZMqHH6r4Tts7J_aSIgg")]
+    [TestCase(UaPublic, "")]
+    public void SubscriptionKeys_RejectsMalformedKeys(string p256dh, string auth)
     {
-        Assert.Throws<ArgumentException>(() => WebPushEncryptor.Encrypt([1, 2, 3], p256dh, auth));
+        Assert.Throws<ArgumentException>(() => SubscriptionKeys.Parse(p256dh, auth));
     }
 }

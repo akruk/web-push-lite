@@ -50,7 +50,7 @@ public sealed class WebPushService : IWebPushService, IDisposable
         request.Headers.Add("TTL", ((long)options.TimeToLive.TotalSeconds).ToString(CultureInfo.InvariantCulture));
 
         if (options.Urgency is { } urgency)
-            request.Headers.Add("Urgency", UrgencyValue(urgency));
+            request.Headers.Add("Urgency", ToHeaderValue(urgency));
 
         if (options.Topic != null)
         {
@@ -60,7 +60,7 @@ public sealed class WebPushService : IWebPushService, IDisposable
 
         if (payload != null)
         {
-            var encrypted = WebPushEncryptor.Encrypt(Encoding.UTF8.GetBytes(payload), subscription.P256DH, subscription.Auth);
+            var encrypted = WebPushEncryptor.Encrypt(Encoding.UTF8.GetBytes(payload), subscription.Keys);
 
             request.Content = new ByteArrayContent(encrypted.Body);
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
@@ -91,7 +91,7 @@ public sealed class WebPushService : IWebPushService, IDisposable
             _httpClient.Dispose();
     }
 
-    private static string UrgencyValue(WebPushUrgency urgency) => urgency switch
+    private static string ToHeaderValue(WebPushUrgency urgency) => urgency switch
     {
         WebPushUrgency.VeryLow => "very-low",
         WebPushUrgency.Low => "low",
@@ -107,8 +107,8 @@ public sealed class WebPushService : IWebPushService, IDisposable
 
         foreach (var c in topic)
         {
-            var ok = c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '-' or '_';
-            if (!ok)
+            var isBase64UrlChar = c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '-' or '_';
+            if (!isBase64UrlChar)
                 throw new ArgumentException("Topic may only contain base64url characters (A-Z, a-z, 0-9, '-', '_').", nameof(topic));
         }
     }

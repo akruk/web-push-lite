@@ -14,17 +14,16 @@ public sealed class WebPushSubscription
     /// <summary>The "auth" secret (base64url).</summary>
     public string Auth { get; }
 
+    /// <summary>The decoded "p256dh" and "auth" keys.</summary>
+    internal SubscriptionKeys Keys { get; }
+
+    /// <exception cref="ArgumentException">The endpoint is not an http(s) URL, or a key is missing or malformed.</exception>
     public WebPushSubscription(string endpoint, string p256dh, string auth)
     {
         if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp))
             throw new ArgumentException("Endpoint must be an absolute http(s) URL.", nameof(endpoint));
 
-        if (string.IsNullOrEmpty(p256dh))
-            throw new ArgumentException("'p256dh' encryption key is required.", nameof(p256dh));
-
-        if (string.IsNullOrEmpty(auth))
-            throw new ArgumentException("'auth' secret is required.", nameof(auth));
-
+        Keys = SubscriptionKeys.Parse(p256dh, auth);
         Endpoint = endpoint;
         P256DH = p256dh;
         Auth = auth;

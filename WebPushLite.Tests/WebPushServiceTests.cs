@@ -129,6 +129,14 @@ public class WebPushServiceTests
         Assert.Throws<ArgumentException>(() => new WebPushSubscription(endpoint, "p", "a"));
     }
 
+    [Test]
+    public void Subscription_RejectsMalformedKeysAtConstruction()
+    {
+        var ex = Assert.Throws<ArgumentException>(() =>
+            new WebPushSubscription("https://push.example.net/send/abc", "BBBB", "BTBZMqHH6r4Tts7J_aSIgg"));
+        Assert.That(ex!.ParamName, Is.EqualTo("p256dh"));
+    }
+
     private static WebPushSubscription Subscription(string endpoint = "https://push.example.net/send/abc")
     {
         using var ua = TestCrypto.CreateUserAgentKey(out var p256dh);

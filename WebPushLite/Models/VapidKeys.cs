@@ -36,24 +36,13 @@ public sealed class VapidKeys
         ValidateSubject(subject);
         Subject = subject;
 
-        var publicKeyBytes = Decode(publicKey, nameof(publicKey), "Public key");
-        if (publicKeyBytes.Length != 65 || publicKeyBytes[0] != 0x04)
-            throw new ArgumentException("Public key must be an uncompressed P-256 point (65 bytes, starting with 0x04).", nameof(publicKey));
+        var parsedPublicKey = P256PublicKey.Parse(publicKey, nameof(publicKey), "Public key");
 
-        var privateKeyBytes = Decode(privateKey, nameof(privateKey), "Private key");
+        var privateKeyBytes = privateKey.DecodeBase64UrlArgument(nameof(privateKey), "Private key");
         if (privateKeyBytes.Length != 32)
             throw new ArgumentException("Private key must be 32 bytes long.", nameof(privateKey));
 
-        _parameters = new ECParameters
-        {
-            Curve = ECCurve.NamedCurves.nistP256,
-            Q = new ECPoint
-            {
-                X = publicKeyBytes.AsSpan(1, 32).ToArray(),
-                Y = publicKeyBytes.AsSpan(33, 32).ToArray()
-            },
-            D = privateKeyBytes
-        };
+        _parameters = parsedPublicKey.ToParameters(privateKeyBytes);
 
         // Fail fast if the keys are not a valid pair, rather than on the first send.
         try
@@ -68,7 +57,7 @@ public sealed class VapidKeys
             throw new ArgumentException("Public and private key do not form a valid P-256 key pair.", nameof(privateKey), e);
         }
 
-        PublicKey = publicKeyBytes.EncodeToBase64Url();
+        PublicKey = parsedPublicKey.ToBase64Url();
         PrivateKey = privateKeyBytes.EncodeToBase64Url();
     }
 
@@ -77,10 +66,12 @@ public sealed class VapidKeys
     public static VapidKeys Generate(string subject)
     {
         using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        var p = ecdsa.ExportParameters(true);
-        byte[] publicKey = [0x04, ..p.Q.X!, ..p.Q.Y!];
+        var keyParameters = ecdsa.ExportParameters(true);
 
-        return new VapidKeys(subject, publicKey.EncodeToBase64Url(), p.D!.EncodeToBase64Url());
+        return new VapidKeys(
+            subject,
+            P256PublicKey.FromParameters(keyParameters).ToBase64Url(),
+            keyParameters.D!.EncodeToBase64Url());
     }
 
     /// <summary>Creates a signed ES256 JWT for the given push service origin.</summary>
@@ -125,21 +116,6 @@ public sealed class VapidKeys
 
         if (!isMailto && !isHttps)
             throw new ArgumentException("Subject must be a \"mailto:\" address or an \"https:\" URL.", nameof(subject));
-    }
-
-    private static byte[] Decode(string value, string paramName, string displayName)
-    {
-        if (string.IsNullOrEmpty(value))
-            throw new ArgumentException($"{displayName} cannot be empty.", paramName);
-
-        try
-        {
-            return value.DecodeFromBase64Url();
-        }
-        catch (FormatException e)
-        {
-            throw new ArgumentException($"{displayName} is not valid base64url.", paramName, e);
-        }
     }
 
     private static string JsonString(string value)

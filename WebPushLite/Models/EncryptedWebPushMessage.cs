@@ -8,17 +8,9 @@ internal sealed class EncryptedWebPushMessage
     /// <summary>Complete request body: aes128gcm header followed by the encrypted record.</summary>
     public byte[] Body { get; }
 
-    /// <summary>The application server's ephemeral public key (also embedded in <see cref="Body"/>).</summary>
-    public byte[] ServerPublicKey { get; }
-
-    /// <summary>The random salt (also embedded in <see cref="Body"/>).</summary>
-    public byte[] Salt { get; }
-
-    public EncryptedWebPushMessage(string contentEncoding, byte[] body, byte[] serverPublicKey, byte[] salt)
+    public EncryptedWebPushMessage(string contentEncoding, byte[] body)
     {
         ContentEncoding = contentEncoding;
         Body = body;
-        ServerPublicKey = serverPublicKey;
-        Salt = salt;
     }
 }
