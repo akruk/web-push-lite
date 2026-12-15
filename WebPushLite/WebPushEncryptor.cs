@@ -1,135 +1,127 @@
 using System;
+using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
-using WebPushLite.Utils;
 using WebPushLite.Models;
 
 [assembly: InternalsVisibleTo("WebPushLite.Tests")]
 
 namespace WebPushLite;
 
+/// <summary>
+/// Message encryption for Web Push, as specified by RFC 8291 using the
+/// "aes128gcm" content coding from RFC 8188 (single record).
+/// </summary>
 internal static class WebPushEncryptor
 {
+    internal const string ContentEncoding = "aes128gcm";
+
+    /// <summary>Record size advertised in the aes128gcm header.</summary>
+    internal const int RecordSize = 4096;
+
+    private static readonly byte[] RecordSizeBytes = ToUInt32BigEndian(RecordSize);
+
+    private const int SaltLength = 16;
+    private const int TagLength = 16;
+    private const int HeaderLength = SaltLength + 4 + 1 + P256PublicKey.Length; // salt || rs || idlen || keyid = 86
+
     /// <summary>
-    ///  
+    /// Largest plaintext that fits in a single record: RFC 8291 section 4 limits
+    /// the encrypted body to 4096 bytes, which leaves room for the header, the
+    /// 0x02 padding delimiter and the AES-GCM tag.
     /// </summary>
-    /// <param name="payload">UTF-8 bytes to encrypt (if null, use zero-length)</param>
-    /// <param name="uaPublicKeyBase64Url">subscription "p256dh" (base64url of uncompressed point, 65 bytes)</param>
-    /// <param name="authSecretBase64Url">subscription "auth" (base64url, 16 bytes)</param>
-    /// <returns></returns>
-    /// <exception cref="ArgumentException"></exception>
-    internal static EncryptedWebPushMessage EncryptAesgcm(byte[] payload, string uaPublicKeyBase64Url, string authSecretBase64Url)
+    internal const int MaxPayloadLength = RecordSize - HeaderLength - 1 - TagLength; // 3993
+
+    /// <param name="payload">Plaintext to encrypt; may be empty.</param>
+    /// <param name="keys">The subscription's p256dh key and auth secret.</param>
+    internal static EncryptedWebPushMessage Encrypt(byte[] payload, SubscriptionKeys keys)
     {
-        // Decode subscription inputs (base64url)
-        var uaPublic = uaPublicKeyBase64Url.DecodeFromBase64Url();    // expected 65 bytes: 0x04 || X(32) || Y(32)
-        var authSecret = authSecretBase64Url.DecodeFromBase64Url();   // expected 16 bytes
-
-        if (uaPublic == null || uaPublic.Length != 65 || uaPublic[0] != 0x04)
-            throw new ArgumentException("User agent public key must be an uncompressed P-256 point (65 bytes, starts with 0x04).", nameof(uaPublicKeyBase64Url));
-        
-        if (authSecret == null || authSecret.Length != 16)
-            throw new ArgumentException("Auth secret must be 16 bytes (base64url).", nameof(authSecretBase64Url));
-
-        // 1) Generate ephemeral server ECDH keypair (P-256)
         using var server = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
-        var serverParams = server.ExportParameters(false);
-        byte[] serverPub = [0x04, ..serverParams.Q.X, ..serverParams.Q.Y]; // 65 bytes
 
-        // 2) Build a public-only ECDH object for the UA public key
-        var uaParams = new ECParameters
-        {
-            Curve = ECCurve.NamedCurves.nistP256,
-            Q = new ECPoint
-            {
-                X = uaPublic.AsSpan(1, 32).ToArray(),
-                Y = uaPublic.AsSpan(1 + 32, 32).ToArray()
-            },
-        };
-        using var uaPublicOnly = ECDiffieHellman.Create(uaParams);
+        var salt = new byte[SaltLength];
+        using (var rng = RandomNumberGenerator.Create())
+            rng.GetBytes(salt);
 
-        // 3) Derive ECDH shared secret
-        // 4) HKDF-ish steps per RFC 8291 (see section 3.3 and 3.4)
-        byte[] prkKey = server.DeriveKeyFromHmac(uaPublicOnly.PublicKey, HashAlgorithmName.SHA256, authSecret);
+        return Encrypt(payload, keys, server, salt);
+    }
+
+    /// <summary>
+    /// Deterministic variant: the caller supplies the application server's ephemeral
+    /// key pair and the salt. Used directly only by tests (RFC 8291 Appendix A).
+    /// </summary>
+    internal static EncryptedWebPushMessage Encrypt(
+        byte[] payload,
+        SubscriptionKeys keys,
+        ECDiffieHellman server,
+        byte[] salt)
+    {
+        if (payload == null)
+            throw new ArgumentNullException(nameof(payload));
+
+        if (keys == null)
+            throw new ArgumentNullException(nameof(keys));
+
+        if (payload.Length > MaxPayloadLength)
+            throw new ArgumentException(
+                $"Payload is {payload.Length} bytes; Web Push allows at most {MaxPayloadLength} bytes of plaintext.",
+                nameof(payload));
+
+        if (salt == null || salt.Length != SaltLength)
+            throw new ArgumentException($"Salt must be {SaltLength} bytes.", nameof(salt));
+
+        var uaPublic = keys.UserAgentPublicKey;
+        var asPublic = P256PublicKey.FromParameters(server.ExportParameters(false));
+
+        using var uaPublicOnly = ECDiffieHellman.Create(uaPublic.ToParameters());
+
+        // PRK_key = HMAC-SHA-256(auth_secret, ecdh_secret)
+        byte[] prkKey = server.DeriveKeyFromHmac(uaPublicOnly.PublicKey, HashAlgorithmName.SHA256, keys.AuthSecret);
 
         // key_info = "WebPush: info" || 0x00 || ua_public || as_public
-        //var keyInfo = BuildKeyInfo(uaPublic, serverPub);
-        var keyInfo = "Content-Encoding: auth\0"u8;
-        
-        // IKM = HMAC-SHA256(PRK_key, key_info || 0x01)
-        var ikm = HmacSha256(prkKey, [..keyInfo, (byte)0x01]);
-        
-        // salt = random(16)
-        var salt = new byte[16];
-        using var rnd = RandomNumberGenerator.Create();
-        rnd.GetBytes(salt);
+        // IKM = HMAC-SHA-256(PRK_key, key_info || 0x01)
+        byte[] ikm = HmacSha256(prkKey, [.."WebPush: info\0"u8, ..uaPublic.Bytes, ..asPublic.Bytes, 0x01]);
 
-        // PRK = HMAC-SHA256(salt, IKM)
-        var prk = HmacSha256(salt, ikm);
+        // PRK = HMAC-SHA-256(salt, IKM)
+        byte[] prk = HmacSha256(salt, ikm);
 
-        // cek_info = "Content-Encoding: aesgcm" || 0x00 + context buffer
-        byte[] cekInfo = [
-            .."Content-Encoding: aesgcm\0"u8,
-            ..GetContextBuffer(uaPublic, serverPub)];
-        
-        // CEK = HMAC-SHA256(PRK, cek_info || 0x01)[0..15]
-        var cek = HmacSha256(prk, [..cekInfo, (byte)0x01], 16);
+        // CEK = HMAC-SHA-256(PRK, "Content-Encoding: aes128gcm" || 0x00 || 0x01)[0..15]
+        byte[] cek = HmacSha256(prk, [.."Content-Encoding: aes128gcm\0"u8, 0x01], 16);
 
-        // nonce_info = "Content-Encoding: nonce" || 0x00 + context buffer
-        byte[] nonceInfo = [
-            .."Content-Encoding: nonce\0"u8,
-            ..GetContextBuffer(uaPublic, serverPub)];
-        
-        // NONCE = HMAC-SHA256(PRK, nonce_info || 0x01)[0..11]
-        var nonce = HmacSha256(prk, [..nonceInfo, (byte)0x01], 12);
+        // NONCE = HMAC-SHA-256(PRK, "Content-Encoding: nonce" || 0x00 || 0x01)[0..11]
+        byte[] nonce = HmacSha256(prk, [.."Content-Encoding: nonce\0"u8, 0x01], 12);
 
-        // 5) Prepare plaintext per RFC8188 single-record format:
-        //    plaintext || 0x02  (minimum: one padding delimiter octet 0x02)
-        byte[] paddedPlain = [0x00, 0x00, ..payload];
+        // Single (and therefore last) record: plaintext || 0x02, no extra padding.
+        byte[] plaintext = [..payload, 0x02];
+        var ciphertext = new byte[plaintext.Length];
+        var tag = new byte[TagLength];
+        using (var aes = new AesGcm(cek))
+            aes.Encrypt(nonce, plaintext, ciphertext, tag);
 
-        // 6) AES-GCM encrypt: ciphertext and 16-byte tag
-        var ciphertext = new byte[paddedPlain.Length];
-        var tag = new byte[16];
-        using (var aesGcm = new AesGcm(cek))
-        {
-            aesGcm.Encrypt(nonce, paddedPlain, ciphertext, tag);
-        }
-        
-        // Body to send is ciphertext concatenated with the 16-byte tag.
-        byte[] body = [..ciphertext, ..tag];
-
-        return new EncryptedWebPushMessage("aesgcm", body, serverPub, salt);
-    }
-    
-    #region Helpers
-
-    internal static byte[] GetContextBuffer(byte[] uaPublicUncompressed, byte[] asPublicUncompressed)
-    {
-        return
+        // Header: salt(16) || rs(uint32 BE) || idlen(1) || keyid = as_public(65)
+        byte[] body =
         [
-            .."P-256\0"u8.ToArray(),
-            ..ConvertInt(uaPublicUncompressed.Length),
-            ..uaPublicUncompressed,
-            ..ConvertInt(asPublicUncompressed.Length),
-            ..asPublicUncompressed
+            ..salt,
+            ..RecordSizeBytes,
+            (byte)P256PublicKey.Length,
+            ..asPublic.Bytes,
+            ..ciphertext,
+            ..tag
         ];
+
+        return new EncryptedWebPushMessage(ContentEncoding, body);
     }
-    
-    private static byte[] ConvertInt(int number)
+
+    private static byte[] HmacSha256(byte[] key, byte[] data, int length = 32)
     {
-        var output = BitConverter.GetBytes(Convert.ToUInt16(number));
-        if (BitConverter.IsLittleEndian)
-            Array.Reverse(output);
-
-        return output;
+        using var hmac = new HMACSHA256(key);
+        var hash = hmac.ComputeHash(data);
+        return length < hash.Length ? hash[..length] : hash;
     }
 
-    internal static byte[] HmacSha256(byte[] key, byte[] data, int length = 32)
+    private static byte[] ToUInt32BigEndian(int value)
     {
-        using var h = new HMACSHA256(key);
-        var hash = h.ComputeHash(data);
-
-        return hash.Length > length ? hash[..length] : hash;
+        var bytes = new byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(bytes, (uint)value);
+        return bytes;
     }
-    
-    #endregion
 }
