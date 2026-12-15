@@ -11,7 +11,7 @@ namespace WebPushLite.Models;
 /// </summary>
 public sealed class VapidKeys
 {
-    private static readonly TimeSpan DefaultExpiration = TimeSpan.FromHours(12);
+    internal static readonly TimeSpan DefaultExpiration = TimeSpan.FromHours(12);
 
     /// <summary>RFC 8292 section 2: the "exp" claim must be no more than 24 hours ahead.</summary>
     private static readonly TimeSpan MaxExpiration = TimeSpan.FromHours(24);
@@ -77,7 +77,10 @@ public sealed class VapidKeys
     /// <summary>Creates a signed ES256 JWT for the given push service origin.</summary>
     /// <param name="audience">Origin of the push service, e.g. "https://fcm.googleapis.com".</param>
     /// <param name="expiration">Lifetime of the token; at most 24 hours. Defaults to 12 hours.</param>
-    public string GenerateJwt(string audience, TimeSpan? expiration = null)
+    public string GenerateJwt(string audience, TimeSpan? expiration = null) =>
+        GenerateJwt(audience, expiration, DateTimeOffset.UtcNow);
+
+    internal string GenerateJwt(string audience, TimeSpan? expiration, DateTimeOffset now)
     {
         if (string.IsNullOrEmpty(audience))
             throw new ArgumentException("Audience is required.", nameof(audience));
@@ -89,7 +92,7 @@ public sealed class VapidKeys
         if (lifetime <= TimeSpan.Zero || lifetime > MaxExpiration)
             throw new ArgumentOutOfRangeException(nameof(expiration), "Expiration must be positive and at most 24 hours.");
 
-        var exp = DateTimeOffset.UtcNow.Add(lifetime).ToUnixTimeSeconds();
+        var exp = now.Add(lifetime).ToUnixTimeSeconds();
 
         const string header = "{\"typ\":\"JWT\",\"alg\":\"ES256\"}";
         var payload = "{\"aud\":" + JsonString(audience)
