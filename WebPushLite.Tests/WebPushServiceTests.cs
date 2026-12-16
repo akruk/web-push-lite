@@ -122,6 +122,92 @@ public class WebPushServiceTests
         Assert.ThrowsAsync<TaskCanceledException>(() => service.SendAsync(Subscription(), "x", cancellationToken: cts.Token));
     }
 
+    [Test]
+    public void CreateRequest_ReusesVapidTokenForSameOrigin()
+    {
+        var now = DateTimeOffset.UtcNow;
+        using var service = new WebPushService(Keys, new HttpClient(), () => now);
+
+        var first = Authorization(service, "https://push.example.net/send/a");
+        var second = Authorization(service, "https://push.example.net/send/b");
+        var otherOrigin = Authorization(service, "https://other.example.net/send/a");
+
+        Assert.That(second, Is.EqualTo(first));
+        Assert.That(otherOrigin, Is.Not.EqualTo(first));
+    }
+
+    [Test]
+    public void CreateRequest_RefreshesVapidTokenAfterHalfItsLifetime()
+    {
+        var now = DateTimeOffset.UtcNow;
+        using var service = new WebPushService(Keys, new HttpClient(), () => now);
+        var options = new WebPushOptions { VapidTokenLifetime = TimeSpan.FromHours(2) };
+
+        var first = Authorization(service, "https://push.example.net/send/a", options);
+        now += TimeSpan.FromMinutes(59);
+        Assert.That(Authorization(service, "https://push.example.net/send/a", options), Is.EqualTo(first));
+
+        now += TimeSpan.FromMinutes(1);
+        var refreshed = Authorization(service, "https://push.example.net/send/a", options);
+        Assert.That(refreshed, Is.Not.EqualTo(first));
+
+        var jwt = refreshed["vapid t=".Length..refreshed.IndexOf(',')];
+        using var claims = JsonDocument.Parse(jwt.Split('.')[1].DecodeFromBase64Url());
+        Assert.That(claims.RootElement.GetProperty("exp").GetInt64(), Is.EqualTo(now.AddHours(2).ToUnixTimeSeconds()));
+    }
+
+    [Test]
+    public void CreateRequest_CachesVapidTokenPerLifetime()
+    {
+        var now = DateTimeOffset.UtcNow;
+        using var service = new WebPushService(Keys, new HttpClient(), () => now);
+
+        var defaultLifetime = Authorization(service, "https://push.example.net/send/a");
+        var shortLifetime = Authorization(service, "https://push.example.net/send/a",
+            new WebPushOptions { VapidTokenLifetime = TimeSpan.FromHours(1) });
+
+        Assert.That(shortLifetime, Is.Not.EqualTo(defaultLifetime));
+    }
+
+    [Test]
+    public async Task SendAsync_ForbiddenResponseDiscardsCachedVapidToken()
+    {
+        var handler = new RecordingHandler(HttpStatusCode.Forbidden);
+        using var client = new HttpClient(handler);
+        var now = DateTimeOffset.UtcNow;
+        using var service = new WebPushService(Keys, client, () => now);
+
+        using (await service.SendAsync(Subscription("https://push.example.net/send/a"), "x")) { }
+        using (await service.SendAsync(Subscription("https://push.example.net/send/a"), "x")) { }
+
+        Assert.That(handler.Authorizations, Has.Count.EqualTo(2));
+        Assert.That(handler.Authorizations[1], Is.Not.EqualTo(handler.Authorizations[0]));
+    }
+
+    [Test]
+    public async Task SendAsync_SuccessfulResponseKeepsCachedVapidToken()
+    {
+        var handler = new RecordingHandler(HttpStatusCode.Created);
+        using var client = new HttpClient(handler);
+        var now = DateTimeOffset.UtcNow;
+        using var service = new WebPushService(Keys, client, () => now);
+
+        using (await service.SendAsync(Subscription("https://push.example.net/send/a"), "x")) { }
+        using (await service.SendAsync(Subscription("https://push.example.net/send/b"), "x")) { }
+
+        Assert.That(handler.Authorizations[1], Is.EqualTo(handler.Authorizations[0]));
+    }
+
+    [Test]
+    public void CreateRequest_RejectsInvalidVapidLifetimeEvenAfterCaching()
+    {
+        using var service = new WebPushService(Keys);
+        Authorization(service, "https://push.example.net/send/a");
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => service.CreateRequest(Subscription(), "x",
+            new WebPushOptions { VapidTokenLifetime = TimeSpan.FromHours(25) }));
+    }
+
     [TestCase("not a url")]
     [TestCase("ftp://push.example.net/x")]
     public void Subscription_RejectsInvalidEndpoint(string endpoint)
@@ -137,6 +223,12 @@ public class WebPushServiceTests
         Assert.That(ex!.ParamName, Is.EqualTo("p256dh"));
     }
 
+    private static string Authorization(WebPushService service, string endpoint, WebPushOptions? options = null)
+    {
+        using var request = service.CreateRequest(Subscription(endpoint), null, options);
+        return request.Headers.GetValues("Authorization").Single();
+    }
+
     private static WebPushSubscription Subscription(string endpoint = "https://push.example.net/send/abc")
     {
         using var ua = TestCrypto.CreateUserAgentKey(out var p256dh);
@@ -146,11 +238,14 @@ public class WebPushServiceTests
     private sealed class RecordingHandler(HttpStatusCode status) : HttpMessageHandler
     {
         public int Requests { get; private set; }
+        public List<string> Authorizations { get; } = [];
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             Requests++;
+            if (request.Headers.TryGetValues("Authorization", out var authorization))
+                Authorizations.Add(authorization.Single());
             return Task.FromResult(new HttpResponseMessage(status));
         }
     }

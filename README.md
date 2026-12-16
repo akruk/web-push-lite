@@ -75,3 +75,6 @@ await webPushService.SendAsync(subscription, payload, new WebPushOptions
   a `null` payload is now allowed.
 - The VAPID subject must be a `mailto:` address or an `https:` URL (RFC 8292).
 - `VapidKeys` checks that the public and private key belong together.
+- `WebPushService` reuses the VAPID token for each push service origin, as RFC 8292 recommends,
+  and signs a new one once half of its lifetime (12 hours by default) has passed, or after
+  `SendAsync` gets a 403 response.

@@ -18,7 +18,9 @@ public sealed class WebPushOptions
     /// <summary>Replaces a still-undelivered message with the same topic. At most 32 base64url characters.</summary>
     public string? Topic { get; set; }
 
-    /// <summary>Lifetime of the VAPID token sent with the request; at most 24 hours. Defaults to 12 hours.</summary>
+    /// <summary>Lifetime of the VAPID token sent with the request; at most 24 hours. Defaults to 12 hours.
+    /// The service reuses a token per push service origin and signs a new one after half its lifetime,
+    /// or after <c>SendAsync</c> gets a 403 response.</summary>
     public TimeSpan? VapidTokenLifetime { get; set; }
 }
 
